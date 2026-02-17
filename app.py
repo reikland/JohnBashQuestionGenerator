@@ -1,26 +1,10 @@
 # app.py (TOUT-EN-UN) — Forecasting pipeline
 # (question → scout(:online) → job builder → Hyperbrowser → selector → judge/repair → final(JSON) → S6 formatter(TXT))
 #
-# Key upgrades:
-#   - Stage 0: Question skeleton (NO URLs)
-#   - Stage 1: Scout anchors with :online model (find likely canonical landing pages / datasets / series IDs)
-#   - Stage 2: Job builder (Hyperbrowser-safe search_jobs) using anchors
-#   - Stage 3: Hyperbrowser search + optional fetch
-#   - Stage 4: Selector chooses best canonical URL (press blocked before selector)
-#   - Stage 4.5: Judge validates selection + proposes repair search_jobs if mismatch
-#   - Stage 5: Final editor integrates the chosen URL into resolution criteria (JSON)
-#   - Stage 6: Formatter rewrites ONLY THE FORM into publish-ready TXT (no JSON, no markdown)
-#
-# Additional policies enforced:
-#   - Elections: Wikipedia is best-practice PRIMARY resolution source (direct election page URL)
-#   - Developing-country economic indicators: Trading Economics is preferred PRIMARY if accessible; official source as backup
-#   - If canonical resolution is ambiguous / topic too general: use Metaculus credible sources policy:
-#       https://www.metaculus.com/faq/#definitions
-#     (must appear in final output when used)
-#
-# Robustness upgrades:
-#   - Allow RAW outputs from "thinking" models.
-#   - Before passing to next stage, run an optional "light JSON shaper" pass that converts raw text into strict JSON.
+# Patch added (URL anti-hallucination):
+# - Deterministic URL allowlist enforcement AFTER S5 and AFTER S6
+# - Optional deterministic fallback if S6 leaks unallowed URLs
+# - S6 prompt hardened: never rewrite URLs; use verbatim from final_json
 #
 # Dependencies: streamlit, requests
 # Run:
@@ -340,20 +324,63 @@ def sanitize_hb_query_and_filters(
 # Topic-type heuristics (Election / Developing-country econ)
 # ----------------------------
 ELECTION_HINTS = [
-    "election", "presidential", "parliamentary", "runoff", "run-off",
-    "by-election", "byelection", "referendum", "ballot", "vote share",
+    "election",
+    "presidential",
+    "parliamentary",
+    "runoff",
+    "run-off",
+    "by-election",
+    "byelection",
+    "referendum",
+    "ballot",
+    "vote share",
 ]
 ECON_HINTS = [
-    "cpi", "inflation", "gdp", "unemployment", "policy rate", "interest rate",
-    "exchange rate", "fx", "current account", "pmi", "retail sales",
+    "cpi",
+    "inflation",
+    "gdp",
+    "unemployment",
+    "policy rate",
+    "interest rate",
+    "exchange rate",
+    "fx",
+    "current account",
+    "pmi",
+    "retail sales",
 ]
 ADVANCED_GEOS = {
-    "united states", "usa", "u.s.", "canada", "united kingdom", "uk",
-    "germany", "france", "italy", "spain", "netherlands", "belgium",
-    "austria", "switzerland", "norway", "sweden", "denmark", "finland",
-    "ireland", "japan", "south korea", "korea", "australia", "new zealand",
-    "singapore", "hong kong", "taiwan", "israel", "iceland",
-    "euro area", "european union", "eu",
+    "united states",
+    "usa",
+    "u.s.",
+    "canada",
+    "united kingdom",
+    "uk",
+    "germany",
+    "france",
+    "italy",
+    "spain",
+    "netherlands",
+    "belgium",
+    "austria",
+    "switzerland",
+    "norway",
+    "sweden",
+    "denmark",
+    "finland",
+    "ireland",
+    "japan",
+    "south korea",
+    "korea",
+    "australia",
+    "new zealand",
+    "singapore",
+    "hong kong",
+    "taiwan",
+    "israel",
+    "iceland",
+    "euro area",
+    "european union",
+    "eu",
 }
 
 
@@ -628,13 +655,32 @@ def extract_years_from_text(s: str) -> List[int]:
 
 
 ARCHIVE_HINTS = [
-    "archive", "archived", "historical", "history", "past", "previous",
-    "legacy", "old", "press-release-20", "newsroom/20", "annual-report-20"
+    "archive",
+    "archived",
+    "historical",
+    "history",
+    "past",
+    "previous",
+    "legacy",
+    "old",
+    "press-release-20",
+    "newsroom/20",
+    "annual-report-20",
 ]
 
 CANON_HINTS = [
-    "dataset", "data", "series", "time-series", "table", "api", "download",
-    "methodology", "definitions", "release-calendar", "calendar", "statistics"
+    "dataset",
+    "data",
+    "series",
+    "time-series",
+    "table",
+    "api",
+    "download",
+    "methodology",
+    "definitions",
+    "release-calendar",
+    "calendar",
+    "statistics",
 ]
 
 
@@ -1108,6 +1154,7 @@ S6_FORMATTER_SYSTEM = (
     "8) The primary source URL must appear inside Resolution Criteria and must be a direct, accessible link.\n"
     "9) Do not add constraints not required for unambiguous resolution. Keep meaning and sources.\n"
     "10) Do not add a period at the end of URLs.\n"
+    "11) URL INTEGRITY: Do NOT add, change, shorten, expand, or rewrite URLs. Use URLs exactly as provided in final_json.\n"
 )
 
 
@@ -1138,10 +1185,7 @@ def looks_like_formatted_txt(s: str) -> bool:
     t = (s or "").strip()
     if not t:
         return False
-    required = [
-        "Title:", "Type:", "Question:",
-        "Resolution Criteria:", "Fine Print:", "Description:"
-    ]
+    required = ["Title:", "Type:", "Question:", "Resolution Criteria:", "Fine Print:", "Description:"]
     return all(r in t for r in required)
 
 
@@ -1211,7 +1255,11 @@ def deterministic_txt_fallback(final_json: Dict[str, Any], resolve_time_iso: str
     out.append(f"Question: {question}" if question else f"Question: Will this occur before {resolve_long}?")
     out.append(f"Resolution Criteria: {rc}" if rc else "Resolution Criteria: This question resolves according to the primary source listed below.")
     out.append(f"Fine Print: {fp}" if fp else "Fine Print: If the primary source is unavailable, use the backup source if provided.")
-    out.append(f"Description: {desc}" if desc else "Description: This question forecasts the stated outcome and is intended to be resolved mechanically using the specified public sources.")
+    out.append(
+        f"Description: {desc}"
+        if desc
+        else "Description: This question forecasts the stated outcome and is intended to be resolved mechanically using the specified public sources."
+    )
     if (qtype or "").strip().lower() == "multiple_choice":
         if isinstance(options, list) and options:
             opts = " | ".join([str(x).strip() for x in options if str(x).strip()])
@@ -1289,6 +1337,124 @@ def final_pass_before_txt(final_obj: Dict[str, Any]) -> Dict[str, Any]:
     if "use_credible_sources_policy" in final_obj:
         keep["use_credible_sources_policy"] = bool(final_obj.get("use_credible_sources_policy"))
     return keep
+
+
+# ----------------------------
+# URL anti-hallucination (deterministic allowlist)
+# ----------------------------
+_URL_RE = re.compile(r"https?://[^\s)>\"]+")
+
+
+def extract_urls(text: str) -> List[str]:
+    return [m.group(0).rstrip(").,;:") for m in _URL_RE.finditer(text or "")]
+
+
+def build_allowed_urls(best_url: str, selection: Dict[str, Any], use_policy: bool) -> Tuple[str, set]:
+    best_norm = _normalize_url(best_url)
+    allowed = set()
+    if best_norm:
+        allowed.add(best_norm)
+
+    for b in (selection.get("backups") or []):
+        if isinstance(b, dict) and b.get("url"):
+            u = _normalize_url(str(b["url"]))
+            if u:
+                allowed.add(u)
+
+    if use_policy:
+        allowed.add(_normalize_url(METACULUS_CREDIBLE_SOURCES_URL))
+
+    return best_norm, allowed
+
+
+def assert_no_unallowed_urls(texts: List[str], allowed: set) -> Tuple[bool, List[str]]:
+    bad: List[str] = []
+    for t in texts:
+        for u in extract_urls(t):
+            if _normalize_url(u) not in allowed:
+                bad.append(u)
+    return (len(bad) == 0, bad)
+
+
+def _rewrite_text_urls_to_best(text: str, allowed: set, best_norm: str) -> str:
+    if not text:
+        return text
+    if not allowed or not best_norm:
+        return text
+
+    urls = extract_urls(text)
+    if not urls:
+        return text
+
+    out = text
+    for u in urls:
+        u_norm = _normalize_url(u)
+        if u_norm not in allowed:
+            out = out.replace(u, best_norm)
+    return out
+
+
+def enforce_url_allowlist_in_final(final_obj: Dict[str, Any], allowed: set, best_norm: str) -> Dict[str, Any]:
+    """
+    Deterministically enforce: no URL outside allowlist in resolution_criteria / fine_print / description.
+    Strategy: replace any unallowed URL with best_norm (primary).
+    Also clamp resolution_sources to allowlist.
+    """
+    if not isinstance(final_obj, dict):
+        return final_obj
+    if not allowed or not best_norm:
+        return final_obj
+
+    final_obj = dict(final_obj)
+    final_obj["resolution_criteria"] = _rewrite_text_urls_to_best(final_obj.get("resolution_criteria", ""), allowed, best_norm)
+    final_obj["fine_print"] = _rewrite_text_urls_to_best(final_obj.get("fine_print", ""), allowed, best_norm)
+    final_obj["description"] = _rewrite_text_urls_to_best(final_obj.get("description", ""), allowed, best_norm)
+
+    rs = final_obj.get("resolution_sources", [])
+    if isinstance(rs, list):
+        cleaned = []
+        for x in rs:
+            if isinstance(x, str):
+                u = _normalize_url(x)
+                if u and u in allowed and u not in cleaned:
+                    cleaned.append(u)
+        final_obj["resolution_sources"] = cleaned
+
+    return final_obj
+
+
+# ----------------------------
+# Policies helper
+# ----------------------------
+def _ensure_policy_sentence(final_obj: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Ensure credible sources policy sentence/link appears when use_credible_sources_policy is true.
+    Avoid trailing period on URL.
+    """
+    if not isinstance(final_obj, dict):
+        return final_obj
+    use_policy = bool(final_obj.get("use_credible_sources_policy"))
+    if not use_policy:
+        return final_obj
+
+    sentence = f"If disputes are plausible, resolve using credible sources per {METACULUS_CREDIBLE_SOURCES_URL}"
+    rc = (final_obj.get("resolution_criteria") or "")
+    fp = (final_obj.get("fine_print") or "")
+
+    already = (METACULUS_CREDIBLE_SOURCES_URL in rc) or (METACULUS_CREDIBLE_SOURCES_URL in fp)
+    if already:
+        return final_obj
+
+    fp2 = fp.strip()
+    if fp2 and not fp2.endswith((".", "!", "?")):
+        fp2 += "."
+    if fp2:
+        fp2 += " "
+    fp2 += sentence
+
+    final_obj = dict(final_obj)
+    final_obj["fine_print"] = fp2.strip()
+    return final_obj
 
 
 # ----------------------------
@@ -1386,10 +1552,7 @@ market = st.selectbox("Market", ["Metaculus", "Manifold", "Other"], index=0)
 language = st.selectbox("Output language", ["English", "French"], index=0)
 
 today_iso_ui = st.text_input("TodayISO (ISO date)", value=datetime.utcnow().date().isoformat())
-resolve_time_ui = st.text_input(
-    "ResolveTime (ISO date, batch-level). Leave blank to use each question's resolve_by.",
-    value=""
-)
+resolve_time_ui = st.text_input("ResolveTime (ISO date, batch-level). Leave blank to use each question's resolve_by.", value="")
 
 topics_raw = st.text_area(
     "Topics (one per line, or JSON list)",
@@ -1526,37 +1689,6 @@ def fetch_for_selector(
     return hits_for_selector, fetch_raw
 
 
-def _ensure_policy_sentence(final_obj: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Ensure credible sources policy sentence/link appears when use_credible_sources_policy is true.
-    Avoid trailing period on URL.
-    """
-    if not isinstance(final_obj, dict):
-        return final_obj
-    use_policy = bool(final_obj.get("use_credible_sources_policy"))
-    if not use_policy:
-        return final_obj
-
-    sentence = f"If disputes are plausible, resolve using credible sources per {METACULUS_CREDIBLE_SOURCES_URL}"
-    rc = (final_obj.get("resolution_criteria") or "")
-    fp = (final_obj.get("fine_print") or "")
-
-    already = (METACULUS_CREDIBLE_SOURCES_URL in rc) or (METACULUS_CREDIBLE_SOURCES_URL in fp)
-    if already:
-        return final_obj
-
-    fp2 = fp.strip()
-    if fp2 and not fp2.endswith((".", "!", "?")):
-        fp2 += "."
-    if fp2:
-        fp2 += " "
-    fp2 += sentence
-
-    final_obj = dict(final_obj)
-    final_obj["fine_print"] = fp2.strip()
-    return final_obj
-
-
 if run:
     topics_list = parse_topics_input(topics_raw)
 
@@ -1677,9 +1809,7 @@ if run:
             # ----------------------------
             # S2) Job builder (Hyperbrowser-safe)
             # ----------------------------
-            jb_msgs = build_job_builder_messages(
-                question, scout, market, language, int(jobs_n), avoid_pdfs, max_age_seconds
-            )
+            jb_msgs = build_job_builder_messages(question, scout, market, language, int(jobs_n), avoid_pdfs, max_age_seconds)
             with topic_container, st.spinner(f"S2 Job builder (OpenRouter: {model_s2}) …"):
                 jb_payload = or_chat(
                     api_key=or_key,
@@ -1972,6 +2102,11 @@ if run:
             selection = dict(selection)
             selection["use_credible_sources_policy"] = bool(use_policy)
 
+            # Build URL allowlist (best + backups + optional policy)
+            best_norm, allowed_urls = build_allowed_urls(best_url, selection, use_policy)
+            if not best_norm:
+                raise RuntimeError("Best URL normalization failed (empty best_norm).")
+
             # ----------------------------
             # S5) Final editor (JSON)
             # ----------------------------
@@ -2003,6 +2138,7 @@ if run:
             if not isinstance(final, dict) or not final.get("resolution_criteria"):
                 raise RuntimeError("S5 final editor did not return valid JSON with resolution_criteria.")
 
+            # Enforce policy + URL allowlist deterministically
             final = dict(final)
             final["use_credible_sources_policy"] = bool(use_policy)
             final = _ensure_policy_sentence(final)
@@ -2012,9 +2148,18 @@ if run:
             if not isinstance(sources, list):
                 sources = []
             sources = [s for s in sources if isinstance(s, str) and s.strip()]
-            if best_url not in sources:
-                sources = [best_url] + sources
+            if best_norm not in [_normalize_url(x) for x in sources]:
+                sources = [best_norm] + sources
             final["resolution_sources"] = sources
+
+            # Deterministic allowlist enforcement (S5)
+            final = enforce_url_allowlist_in_final(final, allowed_urls, best_norm)
+            ok_urls, bad_urls = assert_no_unallowed_urls(
+                [final.get("resolution_criteria", ""), final.get("fine_print", ""), final.get("description", "")],
+                allowed_urls,
+            )
+            if not ok_urls:
+                raise RuntimeError(f"S5 produced unallowed URLs (post-enforcement should be impossible): {bad_urls}")
 
             with topic_container:
                 st.subheader("✅ Final package (JSON)")
@@ -2053,7 +2198,7 @@ if run:
                 )
 
             # ----------------------------
-            # S6) Formatter (TXT)  + last pass to remove candidate sources section
+            # S6) Formatter (TXT) + deterministic enforcement
             # ----------------------------
             today_iso = (today_iso_ui or "").strip() or datetime.utcnow().date().isoformat()
             resolve_time_iso = (resolve_time_ui or "").strip() or (final.get("resolve_by") or "").strip()
@@ -2077,6 +2222,21 @@ if run:
             if not looks_like_formatted_txt(fmt_text):
                 fmt_text = deterministic_txt_fallback(final_for_txt, resolve_time_iso)
 
+            # Deterministic URL allowlist enforcement (S6): if any bad URL appears, fallback deterministically
+            ok_txt_urls, bad_txt_urls = assert_no_unallowed_urls([fmt_text], allowed_urls)
+            if not ok_txt_urls:
+                # Deterministic fallback (already uses enforced final_for_txt)
+                fmt_text = deterministic_txt_fallback(final_for_txt, resolve_time_iso)
+                fmt_text = _strip_markdownish(fmt_text)
+                fmt_text = _remove_options_if_not_mc(fmt_text)
+
+                ok2, bad2 = assert_no_unallowed_urls([fmt_text], allowed_urls)
+                if not ok2:
+                    raise RuntimeError(f"S6 produced unallowed URLs even after deterministic fallback: {bad2}")
+
+                with topic_container:
+                    st.warning(f"S6 leaked unallowed URLs; used deterministic fallback. Bad URLs were: {bad_txt_urls}")
+
             with topic_container:
                 st.subheader("🧾 Final (TXT, publish-ready)")
                 st.code(fmt_text, language="text")
@@ -2085,7 +2245,7 @@ if run:
                 {
                     "topic": topic,
                     "status": "ok",
-                    "best_url": best_url,
+                    "best_url": best_norm,
                     "final": final,
                     "formatted_txt": fmt_text,
                     "judge_status": (judge_out.get("status") if isinstance(judge_out, dict) else ""),
@@ -2114,13 +2274,7 @@ if run:
             with topic_container:
                 st.error(f"Topic failed: {e}")
 
-            batch_results.append(
-                {
-                    "topic": topic,
-                    "status": "error",
-                    "error": str(e),
-                }
-            )
+            batch_results.append({"topic": topic, "status": "error", "error": str(e)})
 
             if not continue_on_error:
                 break
